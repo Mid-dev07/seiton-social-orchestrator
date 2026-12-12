@@ -10,9 +10,9 @@ import {
   resolveWorkspaceRoot,
 } from "@seiton/shared";
 import { eq } from "drizzle-orm";
-import { BrowserContext, Page } from "playwright";
+import { Browser, BrowserContext, Page } from "playwright";
 import { emitPipelineEvent } from "../events";
-import { launchIsolatedPersistentContext } from "./playwright-launcher";
+import { launchHeadlessChromium, launchIsolatedPersistentContext } from "./playwright-launcher";
 
 class AsyncSemaphore {
   private activeCount = 0;
@@ -122,7 +122,8 @@ export class BrowserProfileManager {
    */
   async runWithIsolatedAccountContext<T>(
     account: AccountRow,
-    fn: (context: BrowserContext, page: Page) => Promise<T>
+    fn: (context: BrowserContext, page: Page) => Promise<T>,
+    options: { previewOnly?: boolean } = {}
   ): Promise<T> {
     const previousLock = this.accountLocks.get(account.id) ?? Promise.resolve();
     let releaseAccountLock!: () => void;
@@ -136,13 +137,17 @@ export class BrowserProfileManager {
     await this.semaphore.acquire();
 
     let context: BrowserContext | null = null;
+    let previewBrowser: Browser | undefined;
     try {
-      const userDataDir = this.getAccountProfileDir(account);
-      const { proxyConfig } = this.decryptAccountBindings(account);
-      context = await launchIsolatedPersistentContext({
-        userDataDir,
-        proxy: proxyConfig,
-      });
+      if (options.previewOnly) {
+        // Keep the account lock, but never load saved cookies, proxies or real profiles.
+        previewBrowser = await launchHeadlessChromium();
+        context = await previewBrowser.newContext({ offline: true, serviceWorkers: "block" });
+      } else {
+        const userDataDir = this.getAccountProfileDir(account);
+        const { proxyConfig } = this.decryptAccountBindings(account);
+        context = await launchIsolatedPersistentContext({ userDataDir, proxy: proxyConfig });
+      }
       const existingPages = context.pages();
       const page = existingPages[0] ?? (await context.newPage());
       return await fn(context, page);
@@ -150,6 +155,7 @@ export class BrowserProfileManager {
       if (context) {
         await context.close().catch(() => undefined);
       }
+      await previewBrowser?.close().catch(() => undefined);
       this.semaphore.release();
       releaseAccountLock();
       if (this.accountLocks.get(account.id) === chainedLock) {

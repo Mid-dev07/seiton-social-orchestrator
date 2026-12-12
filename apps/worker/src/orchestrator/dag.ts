@@ -16,20 +16,18 @@ import {
   campaigns,
   contentAssets,
   getMuseRuntimeSettings,
-  getPerformanceMemory,
+  LIVE_UNSUPPORTED,
+  previewMemory,
   getSharedDb,
-  insights,
   isGlobalPaused,
   publishJobs,
   redactSecrets,
   resolveWorkspaceRoot,
-  savePerformanceMemory,
 } from "@seiton/shared";
 import { eq, inArray } from "drizzle-orm";
 import { getPlatformAdapter } from "../adapters";
 import { runCopywriterAgent } from "../agents/copywriter";
 import { runDesignerAgent } from "../agents/designer";
-import { ScrapedJobMetric, runInsightAnalystAgent } from "../agents/insight-analyst";
 import { runQaGateAgent } from "../agents/qa-gate";
 import { runResearcherAgent } from "../agents/researcher";
 import { runStrategistAgent } from "../agents/strategist";
@@ -229,10 +227,6 @@ export async function executeCampaignDag(
   options: ExecuteCampaignOptions = {}
 ): Promise<CampaignExecutionSummary> {
   const db = options.db ?? getSharedDb();
-  const runtimeSettings = getMuseRuntimeSettings(db);
-  const provider = options.provider ?? createModelProvider(runtimeSettings);
-  const profileManager = options.profileManager ?? new BrowserProfileManager();
-
   const campaign = db.select().from(campaigns).where(eq(campaigns.id, campaignId)).get();
   if (!campaign) {
     throw new Error(`Campaign not found: ${campaignId}`);
@@ -259,6 +253,17 @@ export async function executeCampaignDag(
     return returnSummary("PAUSED", 0, 0, true);
   }
 
+  // Reject old queued live requests too, before generating content or opening a browser.
+  if (campaign.dryRun !== 1) {
+    db.update(campaigns).set({ status: "FAILED" }).where(eq(campaigns.id, campaignId)).run();
+    emitPipelineEvent({ type: "campaign:update", campaignId, status: "FAILED", message: LIVE_UNSUPPORTED });
+    return returnSummary("FAILED");
+  }
+
+  const runtimeSettings = getMuseRuntimeSettings(db);
+  const provider = options.provider ?? createModelProvider(runtimeSettings);
+  const profileManager = options.profileManager ?? new BrowserProfileManager();
+
   db.update(campaigns).set({ status: "RUNNING" }).where(eq(campaigns.id, campaignId)).run();
   emitPipelineEvent({
     type: "campaign:update",
@@ -277,8 +282,7 @@ export async function executeCampaignDag(
   const groupFiltered = allAccounts.filter((acc) => {
     if (
       campaign.targetGroupTag === "all" ||
-      campaign.targetGroupTag === "seiton-all" ||
-      options.accountIds?.length
+      campaign.targetGroupTag === "seiton-all"
     ) {
       return targetPlatforms.includes(acc.platform as Platform);
     }
@@ -290,20 +294,7 @@ export async function executeCampaignDag(
 
   const eligibleAccounts: AccountRow[] = [];
   for (const acc of groupFiltered) {
-    if (
-      acc.status === "DISABLED" ||
-      acc.status === "CHALLENGE_PAUSED" ||
-      acc.status === "RATE_LIMITED"
-    ) {
-      continue;
-    }
-    if (acc.postsToday >= acc.dailyPostLimit) {
-      db.update(accounts)
-        .set({ status: "RATE_LIMITED" })
-        .where(eq(accounts.id, acc.id))
-        .run();
-      continue;
-    }
+    if (acc.status !== "IDLE" || acc.postsToday >= acc.dailyPostLimit) continue;
     eligibleAccounts.push(acc);
   }
 
@@ -328,7 +319,7 @@ export async function executeCampaignDag(
 
   let researchBrief!: ResearchBrief;
   try {
-    const perfMemory = getPerformanceMemory(db);
+    const perfMemory = previewMemory();
     const res = await withRetries(MAX_ATTEMPTS, async (attempt) => {
       const stageOut = await runLoggedStage({
         db,
@@ -658,11 +649,7 @@ export async function executeCampaignDag(
     return returnSummary("FAILED");
   }
 
-  // Stage 6: PUBLISH (Isolated Browser Worker + 5 Platform Adapters)
-  const effectiveDryRun =
-    campaign.dryRun === 1 || process.env.DRY_RUN !== "false";
-
-  const scrapedMetrics: ScrapedJobMetric[] = [];
+  // Stage 6: keep PUBLISH as the audit stage, but only permit a local dry-run.
   const publishResults: Array<{
     jobId: string;
     accountId: string;
@@ -678,11 +665,11 @@ export async function executeCampaignDag(
       id: publishRunId,
       campaignId,
       stage: "PUBLISH",
-      modelUsed: "playwright-isolated-worker",
+      modelUsed: options.executionMode === "fast" ? "svg-preview" : "playwright-preview",
       attempt: 1,
       inputJson: JSON.stringify({
         assetCount: finalAssets.length,
-        dryRun: effectiveDryRun,
+        dryRun: true,
       }),
       outputJson: "{}",
       tokensUsed: 0,
@@ -698,7 +685,7 @@ export async function executeCampaignDag(
     campaignId,
     stage: "PUBLISH",
     status: "RUNNING",
-    message: `Menjalankan ${finalAssets.length} browser job terisolasi (DRY_RUN=${effectiveDryRun})`,
+    message: `Membuat ${finalAssets.length} pratinjau lokal tanpa publikasi.`,
   });
 
   // Create PENDING publish_jobs upfront so Kill Switch interruptions are visible cleanly
@@ -736,17 +723,12 @@ export async function executeCampaignDag(
       .set({ status: "RUNNING" })
       .where(eq(publishJobs.id, jobId))
       .run();
-    db.update(accounts)
-      .set({ status: "ACTIVE", lastActiveAt: Date.now() })
-      .where(eq(accounts.id, asset.account.id))
-      .run();
-
     emitPipelineEvent({
       type: "publish_job:update",
       campaignId,
       accountId: asset.account.id,
       status: "RUNNING",
-      message: `Membuka profil browser terisolasi untuk ${asset.account.handle} (${asset.platform})`,
+      message: `Membuat pratinjau untuk ${asset.account.handle} (${asset.platform})`,
     });
 
     try {
@@ -755,27 +737,15 @@ export async function executeCampaignDag(
 
       const outcome = useFastExecution
         ? {
-            status: effectiveDryRun
-              ? ("DRY_RUN_OK" as const)
-              : ("PUBLISHED" as const),
+            status: "DRY_RUN_OK" as const,
             screenshotPath: renderDryRunComposerSvg({
               platform: asset.platform,
               accountId: asset.account.id,
               handle: asset.account.handle,
               caption: asset.caption,
               mediaSha256: asset.mediaSha256,
-              dryRun: effectiveDryRun,
             }),
-            publishedUrl: effectiveDryRun
-              ? undefined
-              : `${adapter.selectors.composerUrl}#published-${asset.account.id}-${Date.now()}`,
             errorMessage: undefined,
-            metric: await adapter.scrapeBasicMetrics(
-              null,
-              null,
-              jobId,
-              asset.account.id
-            ),
           }
         : await profileManager.runWithIsolatedAccountContext(
             asset.account,
@@ -792,8 +762,8 @@ export async function executeCampaignDag(
                 mediaType: asset.mediaType,
                 mediaAbsolutePath: mediaAbs,
                 mediaSha256: asset.mediaSha256,
-                dryRun: effectiveDryRun,
-                livePlatformAutomation: runtimeSettings.livePlatformAutomation,
+                dryRun: true,
+                livePlatformAutomation: false,
                 simulateChallenge,
               };
 
@@ -808,7 +778,6 @@ export async function executeCampaignDag(
                   status: "CHALLENGE_PAUSED" as const,
                   screenshotPath: sessionCheck.challengeScreenshotPath ?? "",
                   errorMessage: sessionCheck.reason ?? "Challenge/CAPTCHA detected",
-                  metric: null as ScrapedJobMetric | null,
                 };
               }
 
@@ -817,41 +786,19 @@ export async function executeCampaignDag(
                   status: "PENDING" as const,
                   screenshotPath: "",
                   errorMessage: "Halted by Global Kill Switch prior to compose",
-                  metric: null as ScrapedJobMetric | null,
                 };
               }
 
               await adapter.composePost(page, payload);
-              const submitRes = await adapter.submitOrDryRun(
-                page,
-                payload,
-                effectiveDryRun
-              );
-              const metric = await adapter.scrapeBasicMetrics(
-                page,
-                submitRes.publishedUrl ?? null,
-                jobId,
-                asset.account.id
-              );
-
-              return {
-                status: submitRes.status,
-                screenshotPath: submitRes.screenshotPath,
-                publishedUrl: submitRes.publishedUrl,
-                errorMessage: submitRes.errorMessage,
-                metric,
-              };
-            }
+              return adapter.submitOrDryRun(page, payload, true);
+            },
+            { previewOnly: true }
           );
 
       if (outcome.status === "PENDING") {
         db.update(publishJobs)
           .set({ status: "PENDING", errorMessage: outcome.errorMessage })
           .where(eq(publishJobs.id, jobId))
-          .run();
-        db.update(accounts)
-          .set({ status: "IDLE" })
-          .where(eq(accounts.id, asset.account.id))
           .run();
         checkKillSwitchOrPause(db, campaignId);
         pausedByKillSwitch = true;
@@ -884,31 +831,17 @@ export async function executeCampaignDag(
         continue;
       }
 
+      if (outcome.status !== "DRY_RUN_OK") throw new Error(LIVE_UNSUPPORTED);
       db.update(publishJobs)
         .set({
           status: outcome.status,
           screenshotPath: outcome.screenshotPath,
-          publishedUrl: outcome.publishedUrl ?? null,
+          publishedUrl: null,
           errorMessage: null,
         })
         .where(eq(publishJobs.id, jobId))
         .run();
 
-      const nextPostsToday = asset.account.postsToday + 1;
-      const nextStatus =
-        nextPostsToday >= asset.account.dailyPostLimit ? "RATE_LIMITED" : "IDLE";
-      db.update(accounts)
-        .set({
-          postsToday: nextPostsToday,
-          status: nextStatus,
-          lastActiveAt: Date.now(),
-        })
-        .where(eq(accounts.id, asset.account.id))
-        .run();
-
-      if (outcome.metric) {
-        scrapedMetrics.push(outcome.metric);
-      }
       publishResults.push({
         jobId,
         accountId: asset.account.id,
@@ -933,10 +866,6 @@ export async function executeCampaignDag(
         })
         .where(eq(publishJobs.id, jobId))
         .run();
-      db.update(accounts)
-        .set({ status: "IDLE", lastActiveAt: Date.now() })
-        .where(eq(accounts.id, asset.account.id))
-        .run();
       publishResults.push({
         jobId,
         accountId: asset.account.id,
@@ -946,12 +875,14 @@ export async function executeCampaignDag(
     }
   }
 
+  const allPreviewsReady = publishResults.length === plannedJobs.length &&
+    publishResults.every((result) => result.status === "DRY_RUN_OK");
   db.update(agentRuns)
     .set({
       outputJson: redactSecrets(JSON.stringify({ results: publishResults, pausedByKillSwitch })),
       durationMs: Date.now() - publishStartedAt,
-      status: pausedByKillSwitch ? "FAILED" : "SUCCESS",
-      errorMessage: pausedByKillSwitch ? "Halted by Global Kill Switch" : null,
+      status: allPreviewsReady ? "SUCCESS" : "FAILED",
+      errorMessage: pausedByKillSwitch ? "Halted by Global Kill Switch" : allPreviewsReady ? null : "Pratinjau belum lengkap.",
     })
     .where(eq(agentRuns.id, publishRunId))
     .run();
@@ -960,63 +891,8 @@ export async function executeCampaignDag(
     return returnSummary("PAUSED", finalAssets.length, publishResults.length, true);
   }
 
-  // Stage 7: INSIGHT ANALYST
-  if (scrapedMetrics.length > 0 && !checkKillSwitchOrPause(db, campaignId)) {
-    if (!checkBudgetOrPause(db, campaignId)) {
-      const previousMemory = getPerformanceMemory(db);
-      const insightOut = await runLoggedStage({
-        db,
-        campaignId,
-        stage: "INSIGHT",
-        modelUsed: process.env.META_MODEL_ORCHESTRATOR || "muse-wonder-1.0",
-        attempt: 1,
-        inputSnapshot: { metricCount: scrapedMetrics.length },
-        execute: async () => {
-          const res = await runInsightAnalystAgent(provider, {
-            campaignId,
-            metrics: scrapedMetrics,
-            previousMemory,
-          });
-          return {
-            output: res,
-            tokensUsed: res.tokensUsed,
-            actualModel: res.modelUsed,
-          };
-        },
-      });
-
-      const collectedAt = Date.now();
-      for (const m of insightOut.output.report.metrics) {
-        db.insert(insights)
-          .values({
-            id: newId("ins"),
-            publishJobId: m.publishJobId,
-            accountId: m.accountId,
-            platform: m.platform,
-            views: m.views,
-            likes: m.likes,
-            replies: m.replies,
-            shares: m.shares,
-            winningPatternSummary: m.winningPatternSummary,
-            collectedAt,
-          })
-          .run();
-      }
-      savePerformanceMemory(db, insightOut.output.nextMemory);
-
-      emitPipelineEvent({
-        type: "insight:update",
-        campaignId,
-        status: "SUCCESS",
-        message: `Insight Analyst menyimpan ${insightOut.output.report.metrics.length} metrik & memperbarui PerformanceMemory.`,
-      });
-    }
-  }
-
-  const anySuccess = publishResults.some(
-    (r) => r.status === "DRY_RUN_OK" || r.status === "PUBLISHED"
-  );
-  const finalStatus: CampaignExecutionSummary["status"] = anySuccess
+  // No platform receipts or observed metrics: do not run INSIGHT or mutate memory.
+  const finalStatus: CampaignExecutionSummary["status"] = allPreviewsReady
     ? "COMPLETED"
     : "FAILED";
 

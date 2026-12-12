@@ -6,13 +6,12 @@ import {
   DbInstance,
   PLATFORM_LIMITS,
   Platform,
-  decryptSecret,
+  LIVE_UNSUPPORTED,
   ensureDir,
   resolveDataPath,
 } from "@seiton/shared";
 import { Page } from "playwright";
 import { BrowserProfileManager } from "../browser/profile-manager";
-import { ScrapedJobMetric } from "../agents/insight-analyst";
 
 export interface PlatformSelectors {
   platform: Platform;
@@ -41,9 +40,8 @@ export interface AdapterComposePayload {
 }
 
 export interface AdapterSubmitResult {
-  status: "DRY_RUN_OK" | "PUBLISHED" | "CHALLENGE_PAUSED";
+  status: "DRY_RUN_OK" | "CHALLENGE_PAUSED";
   screenshotPath: string;
-  publishedUrl?: string;
   errorMessage?: string;
 }
 
@@ -63,12 +61,6 @@ export interface PlatformAdapter {
     payload: AdapterComposePayload,
     dryRun: boolean
   ): Promise<AdapterSubmitResult>;
-  scrapeBasicMetrics(
-    page: Page | null,
-    postUrl: string | null,
-    publishJobId: string,
-    accountId: string
-  ): Promise<ScrapedJobMetric>;
 }
 
 function escapeHtml(text: string): string {
@@ -95,6 +87,7 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
   protected abstract readonly brandColor: string;
 
   validatePayload(payload: AdapterComposePayload): void {
+    if (payload.dryRun !== true) throw new Error(LIVE_UNSUPPORTED);
     const limits = PLATFORM_LIMITS[this.platform];
     if (!payload.caption || payload.caption.trim().length === 0) {
       throw new Error(`Caption kosong ditolak oleh adapter ${this.platform}`);
@@ -256,7 +249,7 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
         <strong>${escapeHtml(this.selectors.displayName)}</strong>
         <span style="color:#94a3b8;margin-left:10px;font-size:13px;">${escapeHtml(payload.account.handle)}</span>
       </div>
-      <span class="badge">${payload.dryRun ? "DRY_RUN PREVIEW · PUBLISH LOCKED" : "LIVE COMPOSER"}</span>
+      <span class="badge">DRY_RUN PREVIEW · PUBLISH LOCKED</span>
     </div>
     <div class="grid">
       <div>
@@ -282,8 +275,8 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
     </div>
     <div class="footer">
       <div style="font-size:12px;color:#94a3b8;">Isolated Profile: ${escapeHtml(payload.account.profileDir)}</div>
-      <button type="button" data-testid="${escapeHtml(publishTestId)}" class="publish-btn" id="publish-btn">
-        ${payload.dryRun ? "Publish Disabled (DRY_RUN)" : "Publish Post"}
+      <button type="button" data-testid="${escapeHtml(publishTestId)}" class="publish-btn" id="publish-btn" disabled>
+        Publish Disabled (DRY_RUN)
       </button>
     </div>
   </div>
@@ -337,46 +330,14 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
   ): Promise<{ ok: boolean; challengeScreenshotPath?: string; reason?: string }> {
     this.validatePayload(payload);
 
-    const useLivePlatform =
-      Boolean(payload.livePlatformAutomation) ||
-      process.env.LIVE_PLATFORM_AUTOMATION === "true";
-
-    if (payload.simulateChallenge) {
-      await page.setContent(this.buildChallengeMockHtml(payload), { waitUntil: "load" });
-    } else if (useLivePlatform) {
-      if (payload.account.encryptedSession) {
-        try {
-          const rawSession = decryptSecret(payload.account.encryptedSession);
-          const parsedSession = JSON.parse(rawSession) as
-            | Array<{ name: string; value: string; domain?: string; path?: string }>
-            | { cookies?: Array<{ name: string; value: string; domain?: string; path?: string }> };
-          const cookieList = Array.isArray(parsedSession)
-            ? parsedSession
-            : Array.isArray(parsedSession.cookies)
-              ? parsedSession.cookies
-              : [];
-          const validCookies = cookieList.filter((c) => c.name && c.value && c.domain);
-          if (validCookies.length > 0) {
-            await page.context().addCookies(
-              validCookies.map((c) => ({
-                name: c.name,
-                value: c.value,
-                domain: c.domain!,
-                path: c.path || "/",
-              }))
-            );
-          }
-        } catch {
-          // Non-cookie metadata JSON — rely on persistent userDataDir cookies
-        }
-      }
-      await page.goto(this.selectors.composerUrl, {
-        waitUntil: "domcontentloaded",
-        timeout: 25000,
-      });
-    } else {
-      await page.setContent(this.buildComposerMockHtml(payload), { waitUntil: "load" });
-    }
+    // All five adapters only support local previews. Never navigate to a platform.
+    if (page.url() !== "about:blank") throw new Error(LIVE_UNSUPPORTED);
+    await page.setContent(
+      payload.simulateChallenge
+        ? this.buildChallengeMockHtml(payload)
+        : this.buildComposerMockHtml(payload),
+      { waitUntil: "load" }
+    );
 
     const challenge = await profileManager.detectAndPauseIfChallenged(
       page,
@@ -392,31 +353,13 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
       };
     }
 
-    if (useLivePlatform) {
-      for (const loginSelector of this.selectors.loginIndicators) {
-        const count = await page.locator(loginSelector).count().catch(() => 0);
-        if (count > 0) {
-          const check = await profileManager.detectAndPauseIfChallenged(
-            page,
-            payload.account,
-            db,
-            [loginSelector]
-          );
-          return {
-            ok: false,
-            challengeScreenshotPath: check.screenshotPath,
-            reason: `Login required (${loginSelector})`,
-          };
-        }
-      }
-    }
-
     return { ok: true };
   }
 
   async composePost(page: Page, payload: AdapterComposePayload): Promise<void> {
     this.validatePayload(payload);
 
+    if (page.url() !== "about:blank") throw new Error(LIVE_UNSUPPORTED);
     const composerLocator = page.locator(this.selectors.composerInput).first();
     await composerLocator.waitFor({ state: "visible", timeout: 10000 });
     await composerLocator.click();
@@ -437,58 +380,12 @@ export abstract class BasePlatformAdapter implements PlatformAdapter {
     payload: AdapterComposePayload,
     dryRun: boolean
   ): Promise<AdapterSubmitResult> {
-    if (dryRun) {
-      const dryRunDir = ensureDir(resolveDataPath("logs", "dry-run"));
-      const filename = `${this.platform}-${payload.account.id}-${Date.now()}.png`;
-      const absPath = path.join(dryRunDir, filename);
-      const relPath = `./data/logs/dry-run/${filename}`;
-      await page.screenshot({ path: absPath, fullPage: true });
-      return {
-        status: "DRY_RUN_OK",
-        screenshotPath: relPath,
-      };
+    if (!dryRun || payload.dryRun !== true || page.url() !== "about:blank") {
+      throw new Error(LIVE_UNSUPPORTED);
     }
-
-    const publishBtn = page.locator(this.selectors.publishButton).first();
-    await publishBtn.waitFor({ state: "visible", timeout: 10000 });
-    await publishBtn.click();
-
-    const liveDir = ensureDir(resolveDataPath("logs", "dry-run"));
-    const filename = `${this.platform}-${payload.account.id}-live-${Date.now()}.png`;
-    const absPath = path.join(liveDir, filename);
-    await page.screenshot({ path: absPath, fullPage: true });
-
-    return {
-      status: "PUBLISHED",
-      screenshotPath: `./data/logs/dry-run/${filename}`,
-      publishedUrl: `${this.selectors.composerUrl}#published-${payload.account.id}-${Date.now()}`,
-    };
-  }
-
-  async scrapeBasicMetrics(
-    _page: Page | null,
-    _postUrl: string | null,
-    publishJobId: string,
-    accountId: string
-  ): Promise<ScrapedJobMetric> {
-    // Deterministic baseline metrics derived from job/account IDs during dry-run/local simulation
-    let seed = 0;
-    const key = `${publishJobId}:${accountId}:${this.platform}`;
-    for (let i = 0; i < key.length; i += 1) {
-      seed = (seed * 33 + key.charCodeAt(i)) >>> 0;
-    }
-    const views = 420 + (seed % 1850);
-    const likes = Math.round(views * (0.06 + (seed % 5) * 0.01));
-    const replies = Math.round(likes * 0.14);
-    const shares = Math.round(likes * 0.19);
-    return {
-      publishJobId,
-      accountId,
-      platform: this.platform,
-      views,
-      likes,
-      replies,
-      shares,
-    };
+    const dryRunDir = ensureDir(resolveDataPath("logs", "dry-run"));
+    const filename = `${this.platform}-${payload.account.id}-${Date.now()}.png`;
+    await page.screenshot({ path: path.join(dryRunDir, filename), fullPage: true });
+    return { status: "DRY_RUN_OK", screenshotPath: `./data/logs/dry-run/${filename}` };
   }
 }

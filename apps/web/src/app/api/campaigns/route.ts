@@ -1,14 +1,14 @@
 import crypto from "node:crypto";
 import {
   CreateCampaignInputSchema,
-  accounts,
+  LIVE_UNSUPPORTED,
   campaigns,
   getSharedDb,
   isGlobalPaused,
   redactSecrets,
 } from "@seiton/shared";
 import { emitPipelineEvent, executeCampaignDag } from "@seiton/worker";
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 
 export const dynamic = "force-dynamic";
@@ -37,25 +37,25 @@ export async function POST(request: Request) {
     }
 
     const input = parsed.data;
-    if (input.dailyQuotaOverride) {
-      db.update(accounts)
-        .set({ dailyPostLimit: input.dailyQuotaOverride })
-        .run();
+    // A preview must not mutate publication limits, even for legacy clients.
+    if (!input.dryRun) {
+      return NextResponse.json({ error: LIVE_UNSUPPORTED }, { status: 409 });
     }
 
     const campaignId = `camp-${crypto.randomUUID().slice(0, 10)}`;
-    const effectiveDryRun = input.dryRun || process.env.DRY_RUN !== "false" ? 1 : 0;
 
+    // Claim on insert: the polling worker cannot pick this up without the
+    // request's executionMode, account selection or simulated challenge.
     db.insert(campaigns)
       .values({
         id: campaignId,
         commandPrompt: input.commandPrompt,
         targetPlatforms: JSON.stringify(input.targetPlatforms),
         targetGroupTag: input.targetGroupTag,
-        dryRun: effectiveDryRun,
+        dryRun: 1,
         maxTokenBudget: input.maxTokenBudget,
         tokensUsed: 0,
-        status: "QUEUED",
+        status: "RUNNING",
         createdAt: Date.now(),
       })
       .run();
@@ -63,15 +63,9 @@ export async function POST(request: Request) {
     emitPipelineEvent({
       type: "campaign:update",
       campaignId,
-      status: "QUEUED",
+      status: "RUNNING",
       message: `Kampanye baru dibuat: "${input.commandPrompt.slice(0, 60)}"`,
     });
-
-    // Atomically claim campaign before execution to avoid duplicate dispatch if standalone worker polls
-    db.update(campaigns)
-      .set({ status: "RUNNING" })
-      .where(and(eq(campaigns.id, campaignId), eq(campaigns.status, "QUEUED")))
-      .run();
 
     const execPromise = executeCampaignDag(campaignId, {
       db,

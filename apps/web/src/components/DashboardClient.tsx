@@ -200,8 +200,7 @@ const DAG_STAGE_META = [
   { key: "COPY", title: "3. Copy Anti-Slop", desc: "Seven Sweeps copywriting" },
   { key: "MEDIA", title: "4. Visual Desain", desc: "Safe-zone & hash unik" },
   { key: "QA", title: "5. QA Gate", desc: "Anti-duplikat <0.60" },
-  { key: "PUBLISH", title: "6. Eksekusi", desc: "Browser profil terisolasi" },
-  { key: "INSIGHT", title: "7. Analitik", desc: "Metrik & memori belajar" },
+  { key: "PUBLISH", title: "6. Pratinjau", desc: "Simulasi tanpa publikasi" },
 ] as const;
 
 const CAMPAIGN_PRESETS = [
@@ -278,7 +277,8 @@ function statusLabelIndonesian(status: string): string {
     case "DRY_RUN_OK":
       return "Simulasi Dry-Run OK";
     case "PUBLISHED":
-      return "Terpublikasi";
+    case "UNVERIFIED":
+      return "Publikasi belum terkonfirmasi";
     default:
       return status;
   }
@@ -290,7 +290,6 @@ function badgeTone(status: string, isLight: boolean): string {
     case "SUCCESS":
     case "PASSED":
     case "DRY_RUN_OK":
-    case "PUBLISHED":
     case "IDLE":
       return isLight
         ? "bg-emerald-50 text-emerald-800 border-emerald-200"
@@ -303,6 +302,8 @@ function badgeTone(status: string, isLight: boolean): string {
       return isLight
         ? "bg-teal-50 text-teal-800 border-teal-200"
         : "bg-teal-500/15 text-teal-300 border-teal-500/30";
+    case "UNVERIFIED":
+    case "PUBLISHED":
     case "PAUSED":
     case "PAUSED_BUDGET":
     case "RATE_LIMITED":
@@ -384,8 +385,6 @@ export function DashboardClient({
   const [targetGroupTag, setTargetGroupTag] = useState("all");
   const [selectedPlatforms, setSelectedPlatforms] = useState<Platform[]>(ALL_PLATFORMS);
   const [maxTokenBudget, setMaxTokenBudget] = useState(50000);
-  const [dailyQuotaOverride, setDailyQuotaOverride] = useState(5);
-  const [dryRun, setDryRun] = useState(true);
   const [executionMode, setExecutionMode] = useState<"fast" | "browser">(
     initialState.runtimeMode === "cloudflare-edge" ? "fast" : "browser"
   );
@@ -748,14 +747,19 @@ export function DashboardClient({
           commandPrompt,
           targetPlatforms: selectedPlatforms,
           targetGroupTag,
-          dryRun,
+          dryRun: true,
           executionMode,
           maxTokenBudget,
-          dailyQuotaOverride,
         }),
       });
       const json = (await res.json()) as { campaignId?: string; error?: string };
-      if (!res.ok) throw new Error(json.error || "Gagal meluncurkan kampanye");
+      if (!res.ok) {
+        if (res.status === 422 && json.campaignId) {
+          await refreshState();
+          setActiveView("gallery");
+        }
+        throw new Error(json.error || "Gagal membuat pratinjau");
+      }
       setActiveView("monitor");
       await refreshState();
       showToast(`Kampanye ${json.campaignId} dijalankan.`);
@@ -850,7 +854,7 @@ export function DashboardClient({
     () =>
       state.accounts.filter(
         (a) =>
-          (a.status === "IDLE" || a.status === "ACTIVE") &&
+          a.status === "IDLE" &&
           a.postsToday < a.dailyPostLimit
       ),
     [state.accounts]
@@ -1032,7 +1036,7 @@ export function DashboardClient({
     {
       id: "monitor",
       label: "3. Monitor Orkestrator",
-      sub: latestCampaign ? `${completedStagesCount}/7 tahap` : "Siaga",
+      sub: latestCampaign ? `${completedStagesCount}/${DAG_STAGE_META.length} tahap` : "Siaga",
       icon: Activity,
     },
     {
@@ -1085,7 +1089,7 @@ export function DashboardClient({
               )}`}
             >
               <ShieldCheck className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
-              {dryRun ? "DRY_RUN Aman" : "MODE LIVE"}
+              Pratinjau saja
             </span>
 
             <span
@@ -1211,9 +1215,9 @@ export function DashboardClient({
               </span>
             </div>
             <div className="flex items-center justify-between">
-              <span className={textMuted}>Browser Live</span>
+              <span className={textMuted}>Publikasi langsung</span>
               <span className="font-semibold">
-                {state.museSettings?.livePlatformAutomation ? "Aktif" : "Simulasi"}
+                Belum didukung
               </span>
             </div>
             <div className="flex items-center justify-between">
@@ -1742,28 +1746,10 @@ export function DashboardClient({
                   </div>
 
                   <div className={`flex flex-wrap items-center justify-between gap-4 rounded-xl border p-4 ${bgElevated}`}>
-                    <label className="flex min-h-11 items-center gap-2.5 text-sm">
-                      <input
-                        type="checkbox"
-                        checked={dryRun}
-                        onChange={(e) => setDryRun(e.target.checked)}
-                        className="h-4 w-4 rounded"
-                      />
-                      <span>
-                        Mode <strong>DRY_RUN</strong> (isi form + screenshot tanpa klik Publish live)
-                      </span>
-                    </label>
-                    <div className="flex items-center gap-2 text-xs">
-                      <span>Kuota/Hari:</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={50}
-                        value={dailyQuotaOverride}
-                        onChange={(e) => setDailyQuotaOverride(Number(e.target.value))}
-                        className={`min-h-11 w-20 rounded-xl border px-3 text-sm ${inputSurface}`}
-                      />
-                    </div>
+                    <p className="text-sm">
+                      <strong>Pratinjau DRY_RUN.</strong> Publikasi langsung belum didukung.
+                      Draf tidak dikirim ke platform dan tidak memakai kuota posting.
+                    </p>
                   </div>
 
                   <button
@@ -1774,7 +1760,7 @@ export function DashboardClient({
                     <Rocket className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
                     {preflightMatchedAccounts.length === 0
                       ? "Belum Ada Akun Siap — Cek Tab Akun"
-                      : `Jalankan Orkestrasi ke ${preflightMatchedAccounts.length} Akun`}
+                      : `Buat Pratinjau untuk ${preflightMatchedAccounts.length} Akun`}
                   </button>
                 </form>
               </div>
@@ -1808,8 +1794,11 @@ export function DashboardClient({
                 <div className={`space-y-3 rounded-2xl border p-5 ${bgSurface}`}>
                   <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-teal-400">
                     <TrendingUp className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
-                    PerformanceMemory
+                    Performa posting
                   </div>
+                  {!state.performanceMemory.winningPatterns.length && (
+                    <p className={`text-xs ${textMuted}`}>Belum ada metrik terverifikasi. Pratinjau tidak dihitung sebagai posting.</p>
+                  )}
                   <ul className="space-y-2 text-xs leading-relaxed">
                     {state.performanceMemory.winningPatterns.slice(0, 3).map((pat, idx) => (
                       <li key={idx} className={`rounded-xl border p-3 ${bgElevated}`}>
@@ -1829,7 +1818,7 @@ export function DashboardClient({
                 <div className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border p-5 ${badgeTone("IDLE", isLight)}`}>
                   <div className="flex items-center gap-2.5 text-sm font-semibold">
                     <CheckCircle2 className="h-5 w-5" strokeWidth={1.5} aria-hidden="true" />
-                    Kampanye selesai! Seluruh aset lolos Anti-Slop &amp; QA Gate.
+                    {latestCampaign.dryRun ? "Pratinjau selesai. Tidak ada posting yang dikirim." : "Riwayat kampanye. Publikasi belum terkonfirmasi."}
                   </div>
                   <button
                     type="button"
@@ -1846,7 +1835,7 @@ export function DashboardClient({
                 <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h2 className="text-base font-bold">
-                      Alur 7 Tahap DAG {latestCampaign ? `(${latestCampaign.id})` : ""}
+                      Alur {DAG_STAGE_META.length} Tahap Pratinjau {latestCampaign ? `(${latestCampaign.id})` : ""}
                     </h2>
                     <p className={`text-xs ${textMuted}`}>
                       {latestCampaign
@@ -1871,7 +1860,7 @@ export function DashboardClient({
                   />
                 </div>
 
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-6">
                   {DAG_STAGE_META.map((stage) => {
                     const st = stageStatusMap.get(stage.key) ?? "IDLE";
                     return (
@@ -1967,10 +1956,10 @@ export function DashboardClient({
               <div className={`flex flex-wrap items-center justify-between gap-3 rounded-2xl border p-5 ${bgSurface}`}>
                 <div>
                   <h2 className="text-base font-bold">
-                    Galeri Konten Siap Pakai, Bukti Browser &amp; Analitik
+                    Galeri Draf dan Pratinjau
                   </h2>
                   <p className={`text-xs ${textMuted}`}>
-                    Setiap konten terverifikasi Anti-Slop, kemiripan lintas akun &lt; 0.60, dan hash media SHA-256 unik.
+                    Periksa status QA setiap draf. Pratinjau bukan bukti publikasi.
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -2025,8 +2014,8 @@ export function DashboardClient({
                             <span className="font-bold">{acc?.handle ?? asset.accountId}</span>
                           </div>
                           <div className="flex flex-wrap gap-1.5">
-                            <span className={`rounded-lg border px-2 py-0.5 font-mono text-xs ${badgeTone("IDLE", isLight)}`}>
-                              Kemiripan: {asset.similarityScore.toFixed(3)}
+                            <span className={`rounded-lg border px-2 py-0.5 font-mono text-xs ${badgeTone(asset.qaStatus, isLight)}`}>
+                              {asset.qaStatus === "PASSED" ? "Lolos QA" : "Perlu revisi"} · Kemiripan: {asset.similarityScore.toFixed(3)}
                             </span>
                             {job && (
                               <span className={`rounded-lg border px-2 py-0.5 text-xs font-semibold ${badgeTone(job.status, isLight)}`}>
@@ -2098,7 +2087,7 @@ export function DashboardClient({
                           <div className="space-y-1.5">
                             <div className={`flex items-center gap-1.5 text-xs font-semibold ${textMuted}`}>
                               <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
-                              Bukti Browser
+                              Pratinjau komposer
                             </div>
                             {screenshotUrl ? (
                               <img
@@ -2252,7 +2241,7 @@ export function DashboardClient({
                       className="h-4 w-4 rounded"
                     />
                     <span>
-                      <strong>Koneksi Browser Sosial Media Live:</strong> buka URL asli (tiktok.com, threads.net, x.com, instagram.com, facebook.com)
+                      <strong>Koneksi browser untuk sesi akun:</strong> tidak mengaktifkan publikasi atau mengubah mode pratinjau.
                     </span>
                   </label>
                   <label className="flex min-h-10 items-center gap-2.5 text-sm">

@@ -6,10 +6,9 @@ import {
   campaigns,
   contentAssets,
   decryptSecret,
-  getPerformanceMemory,
+  previewReporting,
   getSafeMuseSettings,
   getSharedDb,
-  insights,
   isGlobalPaused,
   maskProxyDisplay,
   publishJobs,
@@ -90,13 +89,6 @@ export function buildDashboardState() {
     .orderBy(desc(publishJobs.scheduledAt))
     .limit(80)
     .all();
-  const insightRows = db
-    .select()
-    .from(insights)
-    .orderBy(desc(insights.collectedAt))
-    .limit(60)
-    .all();
-
   const museSettings = getSafeMuseSettings(db);
   const providerMode = museSettings.hasApiKey
     ? "MetaMuseProvider (Live)"
@@ -104,17 +96,13 @@ export function buildDashboardState() {
 
   return {
     globalPaused: isGlobalPaused(db),
-    dryRunDefault: process.env.DRY_RUN !== "false",
+    ...previewReporting(jobRows, agentRunRows),
     providerMode,
     runtimeMode: "local" as const,
     museSettings,
     agentSkills: AGENT_SKILL_STANDARDS,
     accounts: accountRows,
     campaigns: campaignRows,
-    agentRuns: agentRunRows,
     contentAssets: assetRows,
-    publishJobs: jobRows,
-    insights: insightRows,
-    performanceMemory: getPerformanceMemory(db),
   };
 }

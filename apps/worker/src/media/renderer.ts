@@ -337,7 +337,6 @@ export function renderDryRunComposerSvg(params: {
   handle: string;
   caption: string;
   mediaSha256: string;
-  dryRun: boolean;
 }): string {
   const dryRunDir = ensureDir(resolveDataPath("logs", "dry-run"));
   const filename = `${params.platform}-${params.accountId}-${Date.now()}.svg`;
@@ -351,14 +350,14 @@ export function renderDryRunComposerSvg(params: {
   <rect x="20" y="20" width="720" height="48" rx="12" fill="#0f172a"/>
   <text x="40" y="49" fill="#f8fafc" font-family="Segoe UI,sans-serif" font-size="15" font-weight="700">${escapeHtml(params.platform.toUpperCase())} COMPOSER · ${escapeHtml(params.handle)}</text>
   <rect x="520" y="31" width="200" height="26" rx="13" fill="#064e3b"/>
-  <text x="620" y="48" text-anchor="middle" fill="#6ee7b7" font-family="Segoe UI,sans-serif" font-size="11" font-weight="700">${params.dryRun ? "DRY_RUN · PUBLISH LOCKED" : "PUBLISHED"}</text>
+  <text x="620" y="48" text-anchor="middle" fill="#6ee7b7" font-family="Segoe UI,sans-serif" font-size="11" font-weight="700">DRY_RUN · PUBLISH LOCKED</text>
   <rect x="40" y="88" width="680" height="160" rx="10" fill="#020617" stroke="#1e293b"/>
   <text x="58" y="122" fill="#38bdf8" font-family="Segoe UI,sans-serif" font-size="12" font-weight="700">ISOLATED ACCOUNT COMPOSER PREVIEW</text>
   <text x="58" y="156" fill="#e2e8f0" font-family="Segoe UI,sans-serif" font-size="14">${escapeHtml(previewLines.slice(0, 68))}</text>
   <text x="58" y="184" fill="#cbd5e1" font-family="Segoe UI,sans-serif" font-size="14">${escapeHtml(previewLines.slice(68, 136))}</text>
   <text x="58" y="228" fill="#64748b" font-family="monospace" font-size="11">SHA-256: ${escapeHtml(params.mediaSha256.slice(0, 32))}...</text>
   <rect x="550" y="272" width="170" height="36" rx="8" fill="#0e7490" opacity="0.75"/>
-  <text x="635" y="295" text-anchor="middle" fill="#ffffff" font-family="Segoe UI,sans-serif" font-size="12" font-weight="700">${params.dryRun ? "Publish Locked" : "Published"}</text>
+  <text x="635" y="295" text-anchor="middle" fill="#ffffff" font-family="Segoe UI,sans-serif" font-size="12" font-weight="700">Publish Locked</text>
 </svg>`;
 
   fs.writeFileSync(absPath, svg, "utf8");
