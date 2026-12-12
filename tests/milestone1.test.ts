@@ -1,3 +1,6 @@
+import * as shared from "@seiton/shared";
+import { POST } from "../apps/web/src/app/api/campaigns/route";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,7 +16,7 @@ import {
   getPerformanceMemory,
   insights,
   isGlobalPaused,
-  loadWorkspaceEnv,
+  previewReporting,
   publishJobs,
   redactSecrets,
   resolveWorkspaceRoot,
@@ -35,10 +38,12 @@ import {
   StructuredGenerationRequest,
   StructuredGenerationResult,
   executeCampaignDag,
+  getPlatformAdapter,
 } from "@seiton/worker";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-loadWorkspaceEnv();
+// No project credentials or local .env are needed for this suite.
+vi.mock("../packages/shared/src/env", () => ({ loadWorkspaceEnv: () => {} }));
 
 const tempDbFiles: string[] = [];
 
@@ -55,11 +60,15 @@ function createTempTestDb() {
 
 describe("Seiton-Social Media Milestone 1 Verification", () => {
   beforeAll(() => {
-    process.env.DRY_RUN = "true";
-    process.env.META_API_KEY = "mock";
+    vi.stubEnv("MASTER_ENCRYPTION_KEY", randomBytes(32).toString("hex"));
+    vi.stubEnv("DRY_RUN", "true");
+    vi.stubEnv("META_API_KEY", "mock");
+    vi.stubEnv("LIVE_PLATFORM_AUTOMATION", "false");
+    vi.stubEnv("LIVE_PROXY_ENABLED", "false");
   });
 
   afterAll(() => {
+    vi.unstubAllEnvs();
     for (const file of tempDbFiles) {
       if (fs.existsSync(file)) {
         fs.unlinkSync(file);
@@ -202,6 +211,8 @@ describe("Seiton-Social Media Milestone 1 Verification", () => {
 
   it("3. End-to-End DAG + Media Rendering + Playwright Dry-Run across 2 TikTok + 2 X accounts (same & cross platform)", async () => {
     const db = createTempTestDb();
+    const accountsBefore = db.select().from(accounts).all();
+    const memoryBefore = getPerformanceMemory(db);
     const campaignId = "camp-e2e-seiton";
     db.insert(campaigns)
       .values({
@@ -241,7 +252,7 @@ describe("Seiton-Social Media Milestone 1 Verification", () => {
       runs.filter((r) => r.status === "SUCCESS").map((r) => r.stage)
     );
     expect(completedStages).toEqual(
-      new Set(["RESEARCH", "STRATEGY", "COPY", "MEDIA", "QA", "PUBLISH", "INSIGHT"])
+      new Set(["RESEARCH", "STRATEGY", "COPY", "MEDIA", "QA", "PUBLISH"])
     );
 
     const assets = db
@@ -275,16 +286,16 @@ describe("Seiton-Social Media Milestone 1 Verification", () => {
     expect(jobs).toHaveLength(4);
     for (const job of jobs) {
       expect(job.status).toBe("DRY_RUN_OK");
+      expect(job.publishedUrl).toBeNull();
       expect(job.screenshotPath).toContain("dry-run");
       const shotFile = path.resolve(root, job.screenshotPath!);
       expect(fs.existsSync(shotFile)).toBe(true);
       expect(fs.statSync(shotFile).size).toBeGreaterThan(5000);
     }
 
-    const insightRows = db.select().from(insights).all();
-    expect(insightRows.length).toBeGreaterThanOrEqual(4);
-    const memory = getPerformanceMemory(db);
-    expect(memory.lastCampaignId).toBe(campaignId);
+    expect(db.select().from(insights).all()).toEqual([]);
+    expect(getPerformanceMemory(db)).toEqual(memoryBefore);
+    expect(db.select().from(accounts).all()).toEqual(accountsBefore);
 
     db.$client.close();
   });
@@ -392,6 +403,8 @@ describe("Seiton-Social Media Milestone 1 Verification", () => {
     expect(sessionParsed.success).toBe(true);
 
     const db = createTempTestDb();
+    const accountsBefore = db.select().from(accounts).all();
+    const memoryBefore = getPerformanceMemory(db);
     const campaignId = "camp-fast-mode";
     db.insert(campaigns)
       .values({
@@ -416,6 +429,15 @@ describe("Seiton-Social Media Milestone 1 Verification", () => {
     expect(summary.status).toBe("COMPLETED");
     expect(summary.assetsCreated).toBe(2);
     expect(summary.jobsExecuted).toBe(2);
+    const jobs = db.select().from(publishJobs).all();
+    expect(jobs).toHaveLength(2);
+    for (const job of jobs) {
+      expect(job.status).toBe("DRY_RUN_OK");
+      expect(job.publishedUrl).toBeNull();
+    }
+    expect(db.select().from(insights).all()).toEqual([]);
+    expect(getPerformanceMemory(db)).toEqual(memoryBefore);
+    expect(db.select().from(accounts).all()).toEqual(accountsBefore);
 
     const assets = db
       .select()
@@ -475,5 +497,91 @@ describe("Seiton-Social Media Milestone 1 Verification", () => {
     expect(db.select().from(accounts).all()).toHaveLength(0);
 
     db.$client.close();
+  });
+
+  it.each(["fast", "browser"] as const)("blocks persisted live work before the %s pipeline", async (mode) => {
+    const db = createTempTestDb();
+    const before = db.select().from(accounts).all();
+    const campaignId = "legacy-live-" + mode;
+    db.insert(campaigns).values({
+      id: campaignId, commandPrompt: "Legacy queued campaign", targetPlatforms: '["x"]',
+      targetGroupTag: "all", dryRun: 0, maxTokenBudget: 50000,
+      tokensUsed: 0, status: "QUEUED", createdAt: Date.now(),
+    }).run();
+    vi.stubEnv("DRY_RUN", "false");
+    vi.stubEnv("LIVE_PLATFORM_AUTOMATION", "true");
+    try {
+      const result = await executeCampaignDag(campaignId, { db, executionMode: mode });
+      expect(result).toMatchObject({ status: "FAILED", jobsExecuted: 0, tokensUsed: 0 });
+      expect(db.select().from(agentRuns).all()).toEqual([]);
+      expect(db.select().from(publishJobs).all()).toEqual([]);
+      expect(db.select().from(insights).all()).toEqual([]);
+      expect(db.select().from(accounts).all()).toEqual(before);
+    } finally {
+      vi.stubEnv("DRY_RUN", "true");
+      vi.stubEnv("LIVE_PLATFORM_AUTOMATION", "false");
+      db.$client.close();
+    }
+  });
+
+  it("rejects direct submit on all adapters without touching a platform", async () => {
+    for (const platform of ["x", "tiktok", "instagram", "threads", "facebook"] as const) {
+      const adapter = getPlatformAdapter(platform);
+      type Args = Parameters<typeof adapter.submitOrDryRun>;
+      const page = { url: () => "https://example.test/" } as Args[0];
+      const preview = { dryRun: true } as Args[1];
+      await expect(adapter.submitOrDryRun(page, preview, false)).rejects.toThrow(/belum didukung/);
+      await expect(adapter.submitOrDryRun(page, { ...preview, dryRun: false }, true)).rejects.toThrow(/belum didukung/);
+      await expect(adapter.submitOrDryRun(page, preview, true)).rejects.toThrow(/belum didukung/);
+    }
+  });
+
+  it("quarantines legacy claims in the read model without rewriting source rows", () => {
+    const jobs = [{ status: "PUBLISHED", publishedUrl: "https://example.test/#published-old" }];
+    const runs = [
+      { stage: "INSIGHT", inputJson: "{}", outputJson: '{"views":1234}' },
+      { stage: "PUBLISH", inputJson: "{}", outputJson: '{"status":"PUBLISHED"}' },
+    ];
+    const reporting = previewReporting(jobs, runs);
+    expect(JSON.stringify(reporting.agentRuns)).not.toMatch(/1234|PUBLISHED/);
+    expect(reporting).toMatchObject({
+      dryRunDefault: true,
+      publishJobs: [{ status: "UNVERIFIED", publishedUrl: null }],
+      insights: [],
+      performanceMemory: { winningPatterns: [], platformHighlights: {} },
+    });
+    expect(jobs[0]?.status).toBe("PUBLISHED");
+    expect(jobs[0]?.publishedUrl).toBeTruthy();
+  });
+
+  it("local API blocks live requests and ignores legacy daily quota overrides", async () => {
+    const db = createTempTestDb();
+    const getDb = vi.spyOn(shared, "getSharedDb").mockReturnValue(db);
+    const before = db.select().from(accounts).all();
+    const submit = (dryRun: boolean) => POST(new Request("https://example.test/api/campaigns", {
+      method: "POST",
+      body: JSON.stringify({
+        commandPrompt: "Uji kuota pratinjau untuk UMKM",
+        targetPlatforms: ["x"], accountIds: ["acc-x-umkm"],
+        executionMode: "fast", sync: true, dailyQuotaOverride: 1, dryRun,
+      }),
+    }));
+    try {
+      const rejected = await submit(false);
+      expect(rejected.status).toBe(409);
+      expect(await rejected.text()).toMatch(/belum didukung/);
+      expect(db.select().from(campaigns).all()).toEqual([]);
+      const accepted = await submit(true);
+      expect(accepted.status).toBe(201);
+      expect(await accepted.json()).toMatchObject({ summary: { status: "COMPLETED" } });
+      expect(db.select().from(accounts).all()).toEqual(before);
+      expect(db.select().from(publishJobs).all()).toMatchObject([
+        { status: "DRY_RUN_OK", accountId: "acc-x-umkm", publishedUrl: null },
+      ]);
+      expect(db.select().from(insights).all()).toEqual([]);
+    } finally {
+      getDb.mockRestore();
+      db.$client.close();
+    }
   });
 });

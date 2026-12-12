@@ -50,6 +50,7 @@ export const PublishJobStatusSchema = z.enum([
   "RUNNING",
   "DRY_RUN_OK",
   "PUBLISHED",
+  "UNVERIFIED",
   "CHALLENGE_PAUSED",
   "FAILED",
 ]);

@@ -16,6 +16,7 @@ import {
   ResearchBriefSchema,
   UpdateAccountInputSchema,
 } from "../packages/shared/src/schemas";
+import { LIVE_UNSUPPORTED, previewMemory, previewReporting } from "../packages/shared/src/preview";
 import { evaluateCampaignAntiDuplicate } from "../packages/shared/src/similarity";
 
 interface KVLike {
@@ -256,20 +257,7 @@ function createInitialEdgeState(env: Env): EdgeStoreState {
     contentAssets: [],
     publishJobs: [],
     insights: [],
-    performanceMemory: {
-      updatedAt: Date.now(),
-      winningPatterns: [
-        "Studi kasus UMKM hemat waktu pembukuan & desain dengan Seiton.id",
-        "Perbandingan biaya langganan aplikasi premium resmi Seiton vs harga reguler",
-      ],
-      platformHighlights: {
-        tiktok: "Video 9:16 singkat dengan hook angka efisiensi UMKM",
-        threads: "Diskusi tanya-jawab produktivitas owner UMKM",
-        x: "Thread ringkas micro-tips tools bisnis digital",
-        instagram: "Visual 4:5 kontras tinggi dengan CTA cek bio Seiton.id",
-        facebook: "Narasi studi kasus ROI operasional toko lokal",
-      },
-    },
+    performanceMemory: previewMemory(),
   };
 }
 
@@ -464,7 +452,6 @@ function buildSvgComposer(params: {
   caption: string;
   sha256: string;
   challenged: boolean;
-  dryRun: boolean;
 }): string {
   const cleanCaption = params.caption.replace(/\s+/g, " ").slice(0, 128);
   return `<svg xmlns="http://www.w3.org/2000/svg" width="760" height="360" viewBox="0 0 760 360">
@@ -473,14 +460,14 @@ function buildSvgComposer(params: {
   <rect x="20" y="20" width="720" height="48" rx="12" fill="#182030"/>
   <text x="40" y="49" fill="#f8fafc" font-family="system-ui,sans-serif" font-size="15" font-weight="700">${escapeXml(params.platform.toUpperCase())} COMPOSER · ${escapeXml(params.handle)}</text>
   <rect x="510" y="31" width="210" height="26" rx="13" fill="${params.challenged ? "#7f1d1d" : "#064e3b"}"/>
-  <text x="615" y="48" text-anchor="middle" fill="${params.challenged ? "#fca5a5" : "#6ee7b7"}" font-family="system-ui,sans-serif" font-size="11" font-weight="700">${params.challenged ? "CHALLENGE PAUSED" : params.dryRun ? "DRY_RUN · PUBLISH LOCKED" : "PUBLISHED"}</text>
+  <text x="615" y="48" text-anchor="middle" fill="${params.challenged ? "#fca5a5" : "#6ee7b7"}" font-family="system-ui,sans-serif" font-size="11" font-weight="700">${params.challenged ? "CHALLENGE PAUSED" : "DRY_RUN · PUBLISH LOCKED"}</text>
   <rect x="40" y="88" width="680" height="160" rx="10" fill="#0b0f17" stroke="#1e293b"/>
   <text x="58" y="120" fill="${params.challenged ? "#f87171" : "#2dd4bf"}" font-family="system-ui,sans-serif" font-size="12" font-weight="700">${params.challenged ? "CAPTCHA / 2FA CHECKPOINT TERDETEKSI" : "PRATINJAU COMPOSER TERISOLASI"}</text>
   <text x="58" y="156" fill="#e2e8f0" font-family="system-ui,sans-serif" font-size="14">${escapeXml(cleanCaption.slice(0, 64))}</text>
   <text x="58" y="184" fill="#cbd5e1" font-family="system-ui,sans-serif" font-size="14">${escapeXml(cleanCaption.slice(64, 128))}</text>
   <text x="58" y="226" fill="#64748b" font-family="monospace" font-size="11">SHA-256: ${escapeXml(params.sha256.slice(0, 32))}...</text>
   <rect x="550" y="272" width="170" height="36" rx="8" fill="${params.challenged ? "#b91c1c" : "#0d9488"}" opacity="0.85"/>
-  <text x="635" y="295" text-anchor="middle" fill="#ffffff" font-family="system-ui,sans-serif" font-size="12" font-weight="700">${params.challenged ? "Paused (CAPTCHA)" : params.dryRun ? "Publish Locked" : "Published"}</text>
+  <text x="635" y="295" text-anchor="middle" fill="#ffffff" font-family="system-ui,sans-serif" font-size="12" font-weight="700">${params.challenged ? "Paused (CAPTCHA)" : "Publish Locked"}</text>
 </svg>`;
 }
 
@@ -617,7 +604,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       ...store,
       museSettings: safeSettings,
       agentSkills: AGENT_SKILL_STANDARDS,
-      dryRunDefault: true,
+      ...previewReporting(store.publishJobs, store.agentRuns),
       providerMode,
       runtimeMode: "cloudflare-edge",
     });
@@ -887,19 +874,11 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       return jsonResponse({ error: "Input kampanye tidak valid" }, 400);
     }
     const input = parsed.data;
-    if (input.dailyQuotaOverride) {
-      for (const acc of store.accounts) acc.dailyPostLimit = input.dailyQuotaOverride;
-    }
+    if (!input.dryRun) return jsonResponse({ error: LIVE_UNSUPPORTED }, 409);
 
     const eligible = store.accounts.filter((acc) => {
-      if (
-        acc.status === "DISABLED" ||
-        acc.status === "CHALLENGE_PAUSED" ||
-        acc.status === "RATE_LIMITED" ||
-        acc.postsToday >= acc.dailyPostLimit
-      ) {
-        return false;
-      }
+      if (acc.status !== "IDLE" || acc.postsToday >= acc.dailyPostLimit) return false;
+      if (input.accountIds?.length && !input.accountIds.includes(acc.id)) return false;
       const platformMatch = input.targetPlatforms.includes(acc.platform);
       const groupMatch =
         input.targetGroupTag === "all" ||
@@ -1028,7 +1007,6 @@ Every account MUST have completely different wording, topic angle, and opening h
         return {
           acc,
           hook,
-          angle: aiItem?.variantLabel ?? bp.angle,
           caption,
           aspectRatio,
           mediaSha256,
@@ -1071,13 +1049,15 @@ Every account MUST have completely different wording, topic angle, and opening h
         mediaPath: c.mediaPath,
         mediaSha256: c.mediaSha256,
         similarityScore: qaItem?.similarityScore ?? 0,
-        qaStatus: qaItem?.passed ? "PASSED" : "REJECTED",
+        qaStatus: qaResult.allPassed && qaItem?.passed ? "PASSED" : "REJECTED",
         qaNotes: qaItem?.notes.length
           ? qaItem.notes.join("; ")
-          : "Lolos Anti-Slop & QA Gate (< 0.60)",
+          : qaResult.allPassed ? "Lolos Anti-Slop & QA Gate (< 0.60)" : "Draf ditahan karena QA kampanye gagal.",
         createdAt: Date.now(),
       });
 
+      // Keep rejected drafts available for editing, not as successful jobs.
+      if (!qaResult.allPassed || !qaItem?.passed) continue;
       const jobId = `job-${crypto.randomUUID().slice(0, 10)}`;
       const screenshotPath = `/api/media?svg=composer&platform=${encodeURIComponent(
         c.acc.platform
@@ -1096,38 +1076,22 @@ Every account MUST have completely different wording, topic angle, and opening h
         screenshotPath,
         errorMessage: null,
       });
-
-      c.acc.postsToday += 1;
-      c.acc.status = c.acc.postsToday >= c.acc.dailyPostLimit ? "RATE_LIMITED" : "IDLE";
-      c.acc.lastActiveAt = Date.now();
-
-      store.insights.unshift({
-        id: `ins-${crypto.randomUUID().slice(0, 10)}`,
-        publishJobId: jobId,
-        accountId: c.acc.id,
-        platform: c.acc.platform,
-        views: 680 + ((c.acc.handle.length * 137) % 1400),
-        likes: 58 + ((c.acc.handle.length * 29) % 180),
-        replies: 9 + (c.acc.handle.length % 17),
-        shares: 14 + (c.acc.handle.length % 23),
-        winningPatternSummary: c.angle,
-        collectedAt: Date.now(),
-      });
     }
 
-    addRun("PUBLISH", "edge-dispatcher", { jobs: candidates.length }, 150);
-    addRun("INSIGHT", store.museSettings.orchestratorModel, { insightsCollected: candidates.length }, 260);
-
-    campaign.status = "COMPLETED";
+    if (qaResult.allPassed) {
+      addRun("PUBLISH", "edge-preview", { jobs: candidates.length, dryRun: true }, 0);
+    }
+    campaign.status = qaResult.allPassed ? "COMPLETED" : "FAILED";
     store.agentRuns = [...newRuns, ...store.agentRuns].slice(0, 80);
-    store.contentAssets = store.contentAssets.slice(0, 80);
-    store.publishJobs = store.publishJobs.slice(0, 80);
-    store.insights = store.insights.slice(0, 60);
-    store.performanceMemory.updatedAt = Date.now();
-    store.performanceMemory.lastCampaignId = campaignId;
-
+    // A preview may evict old previews, never queued work or unverified history.
+    store.publishJobs = store.publishJobs.filter((job, i) => i < 80 || job.status !== "DRY_RUN_OK");
+    const retained = new Set(store.publishJobs.map((job) => job.assetId));
+    store.contentAssets = store.contentAssets.filter((asset, i) => i < 80 || retained.has(asset.id));
     await saveState(env, store);
-    return jsonResponse({ campaignId, status: "COMPLETED" }, 201);
+    if (!qaResult.allPassed) {
+      return jsonResponse({ campaignId, status: "FAILED", error: "QA menolak kampanye. Draf disimpan tanpa publikasi." }, 422);
+    }
+    return jsonResponse({ campaignId, status: "COMPLETED", dryRun: true }, 201);
   }
 
   // 8. SSE Stream
@@ -1155,7 +1119,6 @@ Every account MUST have completely different wording, topic angle, and opening h
         caption: url.searchParams.get("caption") ?? "",
         sha256: url.searchParams.get("sha") ?? "edge",
         challenged: url.searchParams.get("challenged") === "1",
-        dryRun: url.searchParams.get("dryRun") !== "0",
       });
       return new Response(svg, {
         headers: { "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "no-store" },
